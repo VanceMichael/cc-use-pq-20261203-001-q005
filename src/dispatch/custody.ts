@@ -3,6 +3,7 @@ import type { Command } from '../contracts/commands.js';
 import type { Context, Receipt, ReceiptLine, Shipment, ShipmentLine } from '../contracts/model.js';
 import { check, sum } from '../shared.js';
 import { freshAt, lookup, outlet, quarantine, warehouse } from '../depot/inventory.js';
+import { recordSiteOpening } from '../depot/packing.js';
 import { demandLine, updateDemand } from './allocation.js';
 
 type Depart=Extract<Command,{type:'shipment.depart'}>;
@@ -33,13 +34,22 @@ export function depart(context: Context, command: Depart) {
     const lot=lookup(book.lots,portion.lot,'批号');
     lot.reserved-=portion.quantity;
     lot.transit+=portion.quantity;
+    if (portion.packing) {
+      const pc=lookup(book.cases,portion.packing.caseId,'整箱');
+      check(pc.state==='committed' && pc.shipment===shipment.id && pc.line===portion.id,
+        'CASE_LINK_MISMATCH','整箱 '+pc.id+' 的承诺凭据与发运不一致');
+      pc.state='transit';
+    }
   }
   shipment.status='transit';
   shipment.departedAt=at;
   shipment.carrier=command.carrier;
   shipment.loadLabel=command.loadLabel;
-  context.emit('shipment.depart',shipment.id,[shipment.demand,shipment.destination,...shipment.lines.map(line=>line.lot)],{
+  context.emit('shipment.depart',shipment.id,
+    [shipment.demand,shipment.destination,...shipment.lines.map(line=>line.lot),
+      ...shipment.lines.filter(line=>line.packing).map(line=>line.packing!.caseId)],{
     carrier:shipment.carrier,loadLabel:shipment.loadLabel,total:sum(shipment.lines,line=>line.quantity),
+    sealedCases:shipment.lines.filter(line=>line.packing).map(line=>line.packing!.caseId),
   });
   return shipment;
 }
@@ -53,6 +63,37 @@ function applyDisposition(context: Context, shipment: Shipment, disposition: Rec
   const wanted=demandLine(demand,portion.demandLine);
   const total=disposition.accepted+disposition.refused+disposition.missing;
   check(total<=portion.quantity-processed(portion),'RECEIPT_OVERAGE','累计签收和差异超过发运量');
+
+  const link=portion.packing;
+  if (link) {
+    // 整箱行：一只箱只能选择一种履约方式，且一次性结清，杜绝同一箱既记原封签收又记散件收下。
+    const pc=lookup(book.cases,link.caseId,'整箱');
+    check(pc.lot===portion.lot && pc.declared===portion.quantity,'CASE_LINK_MISMATCH','发运行整箱凭据不一致');
+    check(processed(portion)===0,'CASE_SETTLED_ONCE','原封整箱只能一次签收，不能分批重复登记');
+    check(pc.state==='transit','CASE_NOT_IN_TRANSIT','整箱 '+pc.id+' 不在运输状态，不能签收');
+    // 兼容旧签收格式：未显式给 settlement 且整箱整量收下时，按原封签收登记。
+    if (disposition.settlement==='loose' && disposition.opening===null
+      && disposition.accepted===portion.quantity && disposition.refused===0 && disposition.missing===0) {
+      disposition.settlement='sealed';
+    }
+    if (disposition.settlement==='sealed') {
+      check(disposition.opening===null,'SEALED_SETTLEMENT_CONFLICT','原封签收不能同时登记现场开箱');
+      check(disposition.accepted===portion.quantity && disposition.refused===0 && disposition.missing===0,
+        'SEALED_RECEIPT_FULL','原封箱签收须按标示含量整箱收下，差异请改按现场开验登记');
+    } else if (disposition.settlement==='opened') {
+      const detail=disposition.opening!;
+      check(detail!==null,'OPENING_EVIDENCE_REQUIRED','现场开验签收必须附开箱核对结果');
+      check(total===portion.quantity,'OPENED_RECEIPT_FULL','现场开验须一次性核对整箱全部标示含量');
+      check(disposition.missing===portion.quantity-detail.counted,'OPEN_SHORT_MISMATCH',
+        '开箱少于标示的差额必须登记为 missing，不得记作收下或库存');
+    } else {
+      check(false,'PACKING_SETTLEMENT_REQUIRED','整箱发运行必须选择 sealed（原封签收）或 opened（现场开验）',409);
+    }
+  } else {
+    check(disposition.settlement==='loose' && disposition.opening===null,
+      'SETTLEMENT_MISMATCH','没有包装层级的发运行只能按散件签收');
+  }
+
   check(disposition.accepted===0 || freshAt(lot,article,context.at),'NOT_FRESH_AT_RECEIPT',
     '实到批号不满足最短可使用时长，须按差异处理');
   portion.accepted+=disposition.accepted;
@@ -66,13 +107,31 @@ function applyDisposition(context: Context, shipment: Shipment, disposition: Rec
   lot.lost+=disposition.missing;
   wanted.delivered+=disposition.accepted;
   wanted.committed-=total;
-  if (!disposition.refused) {
-    return null;
+  let exceptionId: string|null=null;
+  if (disposition.refused) {
+    exceptionId=quarantine(context,{
+      lot:lot.id,shipment:shipment.id,line:portion.id,origin:'receipt',reason:disposition.reason!,
+      total:disposition.refused,
+    }).id;
   }
-  return quarantine(context,{
-    lot:lot.id,shipment:shipment.id,line:portion.id,origin:'receipt',reason:disposition.reason!,
-    total:disposition.refused,
-  }).id;
+  if (link) {
+    const pc=lookup(book.cases,link.caseId,'整箱');
+    if (disposition.settlement==='sealed') {
+      pc.state='sealed-received';
+    } else if (disposition.opening) {
+      const opening=recordSiteOpening(context,{
+        detail:disposition.opening,
+        receiver:shipment.destination,
+        shipment,
+        portion,
+        counted:disposition.opening.counted,
+        damaged:disposition.refused,
+        usable:disposition.accepted,
+      });
+      opening.exception=exceptionId;
+    }
+  }
+  return exceptionId;
 }
 
 export function receipt(context: Context, command: RecordReceipt) {
@@ -97,7 +156,9 @@ export function receipt(context: Context, command: RecordReceipt) {
   const demand=lookup(book.demands,shipment.demand,'需求');
   updateDemand(demand);
   context.emit('shipment.receipt',shipment.id,[demand.id,receiver.id,evidence.id,
-    ...command.lines.map(line=>lineOn(shipment,line.line).lot)],{
+    ...command.lines.map(line=>lineOn(shipment,line.line).lot),
+    ...shipment.lines.filter(line=>line.packing).map(line=>line.packing!.caseId),
+    ...command.lines.filter(line=>line.opening).map(line=>line.opening!.id)],{
     receipt:evidence.id,lines:evidence.lines,exceptions,demandStatus:demand.status,
   });
   return {receipt:evidence,shipment,demand,exceptions};

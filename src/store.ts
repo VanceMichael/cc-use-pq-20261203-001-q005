@@ -5,6 +5,7 @@ import { mkdirSync } from 'node:fs';
 import { type Book, type Context, type Event, decode, empty, encode } from './contracts/model.js';
 import { parseEnvelope, type Command } from './contracts/commands.js';
 import { directory, receive, hold, decide } from './depot/inventory.js';
+import { openWarehouseCase } from './depot/packing.js';
 import { cancelDemand, cancelShipment, openDemand, reserve } from './dispatch/allocation.js';
 import { close, depart, receipt, recover } from './dispatch/custody.js';
 import { stockFlow } from './depot/stock-flow.js';
@@ -82,6 +83,8 @@ function execute(context: Context, command: Command): unknown {
       return close(context,command);
     case 'shipment.recover':
       return recover(context,command);
+    case 'case.open':
+      return openWarehouseCase(context,command);
     default:
       return unexpected(command);
   }

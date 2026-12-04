@@ -18,6 +18,8 @@ interface FoodAge {
   depot:string;
   nextCutoff:string;
   available:number;
+  sealed:number;
+  sealedCases:number;
   todayUsable:boolean;
   releasedNeeds:number;
   status:'expired'|'short-dated'|'check-soon'|'clear';
@@ -68,6 +70,8 @@ function boardLine(book:Book,item:Lot,from:string,until:string):FoodAge {
     depot:item.depot,
     nextCutoff,
     available:item.available,
+    sealed:item.sealed,
+    sealedCases:book.cases ? [...book.cases.values()].filter(pc=>pc.lot===item.id && pc.state==='sealed').length : 0,
     todayUsable,
     releasedNeeds:item.held,
     status,

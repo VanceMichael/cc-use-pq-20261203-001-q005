@@ -34,6 +34,7 @@ interface ForecastLot {
   depot:string;
   article:string;
   available:number;
+  sealed:number;
   tentativelyAssigned:number;
   unassigned:number;
 }
@@ -75,7 +76,7 @@ class WorkingSupply {
     for (const lot of this.book.lots.values()) {
       if (depots.has(lot.depot) && lot.available) {
         const assigned=this.taken.get(lot.id)??0;
-        lots.push({lot:lot.id,depot:lot.depot,article:lot.article,available:lot.available,
+        lots.push({lot:lot.id,depot:lot.depot,article:lot.article,available:lot.available,sealed:lot.sealed,
           tentativelyAssigned:assigned,unassigned:lot.available-assigned});
       }
     }

@@ -1,7 +1,7 @@
 
-import type { Command } from '../contracts/commands.js';
-import type { Book, Context, Demand, DemandLine, Shipment, ShipmentLine } from '../contracts/model.js';
-import { admissibleLots, lookup, outlet, warehouse } from '../depot/inventory.js';
+import type { Command, SelectionRow } from '../contracts/commands.js';
+import type { Book, Context, Demand, DemandLine, PackCase, Shipment, ShipmentLine } from '../contracts/model.js';
+import { admissibleLots, freshAt, lookup, outlet, warehouse } from '../depot/inventory.js';
 import { check, sum } from '../shared.js';
 
 type DemandOpen=Extract<Command,{type:'demand.open'}>;
@@ -71,18 +71,62 @@ interface Shortfall {
 }
 
 function makeLine(id: string, demandLine: string, lot: string, quantity: number): ShipmentLine {
-  return {id,demandLine,lot,quantity,accepted:0,refused:0,missing:0,recovered:0};
+  return {id,demandLine,lot,quantity,accepted:0,refused:0,missing:0,recovered:0,packing:null};
+}
+
+function makeCaseLine(id: string, demandLine: string, lot: string, pc: PackCase): ShipmentLine {
+  return {
+    id,demandLine,lot,quantity:pc.declared,accepted:0,refused:0,missing:0,recovered:0,
+    packing:{mode:'sealed',caseId:pc.id,caseUnit:pc.caseUnit,declared:pc.declared},
+  };
+}
+
+// 校验一只被点名的原封箱确实可承诺：属于本仓、本物资批次、接收用途与时效合格，
+// 且当前仍是 sealed。承诺后箱状态立即锁定，同一箱不可能再被另一笔需求拆用。
+function resolveCase(book: Book, selected: SelectionRow, line: DemandLine,
+                     depot: string, group: Parameters<typeof admissibleLots>[3], arrival: string,
+                     seen: Set<string>, lines: ShipmentLine[]): number {
+  let caseUnits=0;
+  for (const caseId of selected.cases) {
+    check(!seen.has(caseId),'DUPLICATE_CASE','同一笔预留中整箱重复选择 '+caseId,400);
+    seen.add(caseId);
+    const pc=lookup(book.cases,caseId,'整箱');
+    check(pc.state==='sealed','CASE_NOT_CALLABLE','整箱 '+caseId+' 已承诺、在途或已开箱，不能再次分配');
+    const lot=lookup(book.lots,pc.lot,'批号');
+    check(pc.depot===depot && lot.depot===depot && lot.article===line.article,
+      'CASE_SCOPE','整箱 '+caseId+' 不属于本仓该需求物资的批次');
+    const article=lookup(book.articles,line.article,'物资');
+    check(lot.allowed.includes(group),'CASE_NOT_ELIGIBLE',
+      '整箱 '+caseId+' 的批次接收类别不包含该站点');
+    check(freshAt(lot,article,arrival),'CASE_NOT_ELIGIBLE',
+      '整箱 '+caseId+' 的保质期不满足计划到达时效');
+    caseUnits+=pc.declared;
+    check(lines.length<120,'TRUCK_LINES_LIMIT','一次出库最多使用 120 条批号分配行');
+    lines.push(makeCaseLine('line-'+(lines.length+1),line.id,lot.id,pc));
+  }
+  if (selected.quantity!==null) {
+    check(selected.quantity===caseUnits,'CASE_QUANTITY_MISMATCH',
+      '整箱选择数量 '+selected.quantity+' 与所选箱标示含量合计 '+caseUnits+' 不一致');
+  }
+  return caseUnits;
 }
 
 function placement(book: Book, demand: Demand, command: Reserve, group: Parameters<typeof admissibleLots>[3]) {
   const result: ShipmentLine[]=[];
   const shortfalls: Shortfall[]=[];
   const allocated=new Map<string,number>();
+  const seenCases=new Set<string>();
   for (const selected of command.selection) {
     const line=demandLine(demand,selected.line);
     const availableDemand=outstanding(line);
     const article=lookup(book.articles,line.article,'物资');
-    let remaining=Math.min(selected.quantity,availableDemand);
+    if (selected.cases.length>0) {
+      const caseUnits=resolveCase(book,selected,line,command.depot,group,command.plannedArrival,seenCases,result);
+      check(caseUnits<=availableDemand,'COMMITMENT_EXCEEDS_DEMAND',
+        '整箱折合 '+caseUnits+' 超过需求行 '+line.id+' 尚未满足的 '+availableDemand);
+      continue;
+    }
+    let remaining=Math.min(selected.quantity??0,availableDemand);
     for (const lot of admissibleLots(book,command.depot,article,group,command.plannedArrival)) {
       const amount=Math.min(remaining,lot.available-(allocated.get(lot.id)??0));
       if (amount===0) {
@@ -96,9 +140,9 @@ function placement(book: Book, demand: Demand, command: Reserve, group: Paramete
         break;
       }
     }
-    const reserved=Math.min(selected.quantity,availableDemand)-remaining;
-    if (reserved!==selected.quantity) {
-      shortfalls.push({line:line.id,requested:selected.quantity,reserved,
+    const reserved=Math.min(selected.quantity??0,availableDemand)-remaining;
+    if (reserved!==(selected.quantity??0)) {
+      shortfalls.push({line:line.id,requested:selected.quantity??0,reserved,
         reason:remaining>0?'stock':'already-covered'});
     }
   }
@@ -118,12 +162,6 @@ export function reserve(context: Context, command: Reserve) {
   check(command.partial || outcome.shortfalls.length===0,'SHORTFALL',
     '整单预留失败，缺口行 '+outcome.shortfalls.map(item=>item.line).join('、'));
   check(outcome.lines.length>0,'NO_ALLOCATION','没有找到可用且仍有未满足需求的物资');
-  for (const line of outcome.lines) {
-    const lot=lookup(book.lots,line.lot,'批号');
-    lot.available-=line.quantity;
-    lot.reserved+=line.quantity;
-    demandLine(demand,line.demandLine).committed+=line.quantity;
-  }
   const shipment: Shipment={
     id:command.shipment,
     demand:demand.id,
@@ -139,9 +177,30 @@ export function reserve(context: Context, command: Reserve) {
     lines:outcome.lines,
   };
   book.shipments.set(shipment.id,shipment);
-  context.emit('shipment.reserve',shipment.id,[demand.id,shipment.depot,...shipment.lines.map(line=>line.lot)],{
+  for (const line of outcome.lines) {
+    const lot=lookup(book.lots,line.lot,'批号');
+    demandLine(demand,line.demandLine).committed+=line.quantity;
+    if (line.packing) {
+      // 整箱承诺：折合量从原封箱桶移入预留桶，并把具体箱锁定到本发运行。
+      const pc=lookup(book.cases,line.packing.caseId,'整箱');
+      check(pc.state==='sealed','CASE_NOT_CALLABLE','整箱 '+pc.id+' 已被其他办理占用');
+      check(pc.declared===line.quantity && pc.lot===line.lot,'CASE_LINK_MISMATCH','整箱凭据与分配行不一致');
+      lot.sealed-=line.quantity;
+      lot.reserved+=line.quantity;
+      pc.state='committed';
+      pc.shipment=shipment.id;
+      pc.line=line.id;
+    } else {
+      lot.available-=line.quantity;
+      lot.reserved+=line.quantity;
+    }
+  }
+  context.emit('shipment.reserve',shipment.id,[demand.id,shipment.depot,
+    ...shipment.lines.map(line=>line.lot),
+    ...shipment.lines.filter(line=>line.packing).map(line=>line.packing!.caseId)],{
     destination:shipment.destination,plannedArrival:shipment.plannedArrival,
-    portions:shipment.lines.map(line=>({line:line.id,demandLine:line.demandLine,lot:line.lot,quantity:line.quantity})),
+    portions:shipment.lines.map(line=>({line:line.id,demandLine:line.demandLine,lot:line.lot,
+      quantity:line.quantity,packing:line.packing})),
     shortfalls:outcome.shortfalls,
   });
   return {shipment,shortfalls:outcome.shortfalls};
@@ -155,7 +214,15 @@ export function cancelShipment(context: Context, command: CancelShipment) {
   for (const line of shipment.lines) {
     const lot=lookup(book.lots,line.lot,'批号');
     lot.reserved-=line.quantity;
-    lot.available+=line.quantity;
+    if (line.packing) {
+      lot.sealed+=line.quantity;
+      const pc=lookup(book.cases,line.packing.caseId,'整箱');
+      pc.state='sealed';
+      pc.shipment=null;
+      pc.line=null;
+    } else {
+      lot.available+=line.quantity;
+    }
     demandLine(demand,line.demandLine).committed-=line.quantity;
   }
   shipment.status='cancelled';

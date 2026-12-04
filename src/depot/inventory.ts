@@ -1,6 +1,6 @@
 
 import type { Command } from '../contracts/commands.js';
-import type { Article, Book, Context, Destination, Exception, Lot, Site } from '../contracts/model.js';
+import type { Article, Book, Context, Destination, Exception, Lot, PackCase, Site } from '../contracts/model.js';
 import { check, upperSeconds } from '../shared.js';
 
 export function lookup<T>(registry: Map<string,T>, key: string, type: string): T {
@@ -108,6 +108,30 @@ export function receive(context: Context, command: LotReceive) {
   check(command.condition==='held' || command.expiresAt>at,
     'LOT_EXPIRED','过期物资只能登记为隔离');
   const held=command.condition==='held' ? command.quantity : 0;
+
+  let looseUnits=command.quantity-held;
+  let sealedUnits=0;
+  const newCases: PackCase[]=[];
+  if (command.packing) {
+    const pack=article.pack;
+    check(pack!==null,'PACK_WITHOUT_SPEC','物资 '+article.id+' 没有声明整箱含量，不能登记整箱明细');
+    const {cases:caseIds,loose:declaredLoose}=command.packing;
+    const expected=caseIds.length*pack.content+declaredLoose;
+    check(command.quantity===expected,'PACKING_QUANTITY_MISMATCH',
+      '入库总量 '+command.quantity+' 与整箱明细（'+caseIds.length+' 箱×'+pack.content+' + 散件 '+declaredLoose
+        +' = '+expected+'）不一致');
+    for (const caseId of caseIds) {
+      check(!book.cases.has(caseId),'ALREADY_EXISTS','整箱编号已使用 '+caseId);
+      newCases.push({
+        id:caseId, lot:command.lot, article:article.id, depot:place.id,
+        caseUnit:pack.caseUnit, declared:pack.content, state:'sealed',
+        shipment:null, line:null, opening:null, openedAt:null,
+      });
+    }
+    looseUnits=declaredLoose;
+    sealedUnits=caseIds.length*pack.content;
+  }
+
   const lot: Lot={
     id:command.lot,
     article:article.id,
@@ -117,16 +141,30 @@ export function receive(context: Context, command: LotReceive) {
     expiresAt:command.expiresAt,
     arrivedAt:at,
     total:command.quantity,
-    available:command.quantity-held,
+    available:looseUnits,
+    sealed:sealedUnits,
     held,
     reserved:0,transit:0,delivered:0,disposed:0,lost:0,
   };
   book.lots.set(lot.id,lot);
-  context.emit('lot.receive',lot.id,[lot.depot,lot.article],{quantity:lot.total,held,expiresAt:lot.expiresAt,allowed:lot.allowed});
+  for (const item of newCases) {
+    book.cases.set(item.id,item);
+    context.emit('case.receive',item.id,[lot.id,lot.article,lot.depot],{
+      lot:lot.id, article:lot.article, depot:lot.depot, caseUnit:item.caseUnit,
+      declared:item.declared, state:item.state,
+    });
+  }
+  context.emit('lot.receive',lot.id,[lot.depot,lot.article,...newCases.map(item=>item.id)],{
+    quantity:lot.total,held,expiresAt:lot.expiresAt,allowed:lot.allowed,
+    loose:looseUnits,sealed:sealedUnits,
+    caseCount:newCases.length,
+    caseContent:article.pack?.content??null,
+    caseIds:newCases.map(item=>item.id),
+  });
   const item=held ? quarantine(context,{
     lot:lot.id,shipment:null,line:null,origin:'depot-intake',reason:command.reason!,total:held,
   }) : null;
-  return {lot,exception:item?.id??null};
+  return {lot,cases:newCases,exception:item?.id??null};
 }
 
 export function hold(context: Context, command: LotHold) {

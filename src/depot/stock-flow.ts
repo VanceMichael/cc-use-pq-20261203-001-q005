@@ -1,9 +1,9 @@
 
-import type { Book, Event, Lot } from '../contracts/model.js';
+import type { Book, Event, Lot, ShipmentLine } from '../contracts/model.js';
 import { lookup } from './inventory.js';
 import { check, sum } from '../shared.js';
 
-const accounts=['available','held','reserved','transit','delivered','disposed','lost'] as const;
+const accounts=['available','sealed','held','reserved','transit','delivered','disposed','lost'] as const;
 export type Account=typeof accounts[number];
 type Balances=Record<Account,number>;
 
@@ -19,7 +19,7 @@ interface Movement {
 }
 
 function emptyBalances():Balances {
-  return {available:0,held:0,reserved:0,transit:0,delivered:0,disposed:0,lost:0};
+  return {available:0,sealed:0,held:0,reserved:0,transit:0,delivered:0,disposed:0,lost:0};
 }
 
 function currentLot(book:Book,id:string):Lot {
@@ -38,8 +38,9 @@ function requiredQuantity(entry:unknown):number {
 }
 
 type Emit=(from:Account|null,to:Account,n:number)=>void;
+type Endpoint=Account | ((line:ShipmentLine)=>Account);
 
-function shipmentMove(book:Book, lot:Lot, e:Event, from:Account, to:Account, emit:Emit) {
+function shipmentMove(book:Book, lot:Lot, e:Event, from:Endpoint, to:Endpoint, emit:Emit) {
   const shipment=book.shipments.get(e.subject);
   // Timeline link tokens are shared by business namespaces. The source
   // shipment record is the authority for which lines belong to this lot.
@@ -48,7 +49,9 @@ function shipmentMove(book:Book, lot:Lot, e:Event, from:Account, to:Account, emi
   }
   for (const line of shipment.lines) {
     if (line.lot===lot.id) {
-      emit(from,to,line.quantity);
+      const source=typeof from==='function'?from(line):from;
+      const target=typeof to==='function'?to(line):to;
+      emit(source,target,line.quantity);
     }
   }
 }
@@ -68,11 +71,24 @@ function allMovements(book:Book,lot:Lot,event:Event):Movement[] {
   switch(event.kind) {
     case 'lot.receive': {
       if (event.subject===lot.id) {
-        const data=event.details as {held:number;quantity:number};
+        const data=event.details as {held:number;quantity:number;loose?:number;sealed?:number};
         const total=requiredQuantity(data.quantity);
         const held=requiredQuantity(data.held);
-        emit(null,'available',total-held);
+        const sealed=requiredQuantity(data.sealed??0);
+        const loose=typeof data.loose==='number' ? requiredQuantity(data.loose) : total-held-sealed;
+        emit(null,'available',loose);
+        emit(null,'sealed',sealed);
         emit(null,'held',held);
+      }
+      break;
+    }
+    case 'case.open': {
+      const opening=book.openings.get(event.subject);
+      // 仓内开箱的三个去向由本事件记账；现场开验的去向已包含在 shipment.receipt 行内。
+      if (opening && opening.lot===lot.id && opening.kind==='warehouse') {
+        emit('sealed','available',opening.usable);
+        emit('sealed','held',opening.damaged);
+        emit('sealed','lost',opening.short);
       }
       break;
     }
@@ -92,13 +108,13 @@ function allMovements(book:Book,lot:Lot,event:Event):Movement[] {
       break;
     }
     case 'shipment.reserve':
-      shipmentMove(book,lot,event,'available','reserved',emit);
+      shipmentMove(book,lot,event,line=>line.packing?'sealed':'available','reserved',emit);
       break;
     case 'shipment.depart':
       shipmentMove(book,lot,event,'reserved','transit',emit);
       break;
     case 'shipment.cancel':
-      shipmentMove(book,lot,event,'reserved','available',emit);
+      shipmentMove(book,lot,event,'reserved',line=>line.packing?'sealed':'available',emit);
       break;
     case 'shipment.receipt': {
       const {lines}=event.details as ReceiptMovement;

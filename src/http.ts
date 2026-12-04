@@ -129,6 +129,14 @@ async function route(store:Store,req:IncomingMessage,res:ServerResponse,clock:()
     page(store,res,{kind:'inventory',depot:query.key('depot',true),article:query.key('article',true)},query);
     return;
   }
+  if (path==='/api/cases' || path==='/api/cartons') {
+    page(store,res,{kind:'cases',lot:query.key('lot',true)},query);
+    return;
+  }
+  if (path==='/api/openings') {
+    page(store,res,{kind:'openings',lot:query.key('lot',true)},query);
+    return;
+  }
   if (path==='/api/ledger') {
     page(store,res,{kind:'ledger',depot:query.key('depot',true)},query);
     return;
@@ -196,7 +204,7 @@ async function route(store:Store,req:IncomingMessage,res:ServerResponse,clock:()
     reply(res,200,data,data.revision);
     return;
   }
-  const match=path.match(/^\/api\/(lots|demands|shipments|exceptions|boards)\/([^/]+)$/);
+  const match=path.match(/^\/api\/(lots|demands|shipments|exceptions|boards|cases|cartons|openings)\/([^/]+)$/);
   check(match,'NOT_FOUND','没有此访问入口',404);
   const code=id(match[2],'编号');
   switch (match[1]) {
@@ -211,6 +219,13 @@ async function route(store:Store,req:IncomingMessage,res:ServerResponse,clock:()
       return;
     case 'exceptions':
       page(store,res,{kind:'exception',exception:code},query);
+      return;
+    case 'cases':
+    case 'cartons':
+      page(store,res,{kind:'case',caseId:code},query);
+      return;
+    case 'openings':
+      page(store,res,{kind:'opening',opening:code},query);
       return;
     case 'boards': {
       const at=query.time('at',wholeSeconds(clock()));

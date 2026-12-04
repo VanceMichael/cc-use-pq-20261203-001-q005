@@ -8,6 +8,70 @@ export type DispatchStatus = 'loading' | 'transit' | 'closed' | 'cancelled';
 export type DemandStatus = 'open' | 'cancelled' | 'fulfilled';
 export type ContainerKind = 'food' | 'drinking-water' | 'shelter-supply';
 
+// 包装层级：物资的基础单位是散件单位（如“包”），整箱按 caseUnit 计数，
+// 每箱标示含量 content 个基础单位。未声明 pack 的物资继续按单一单位使用。
+export interface PackSpec {
+  caseUnit: string;
+  content: number;
+}
+
+// 整箱实例的生命周期。原封箱是可调用的具体实物，承诺、出库、签收都锁定到箱编号。
+export type CaseState = 'sealed' | 'committed' | 'transit' | 'sealed-received' | 'opened';
+export type OpeningKind = 'warehouse' | 'site';
+// 签收时对一笔发运行的履约方式：普通散件、原封整箱签收、现场开验后收散件。
+export type Settlement = 'loose' | 'sealed' | 'opened';
+
+export interface DamageItem {
+  item: string;
+  quantity: number;
+  reason: string | null;
+}
+
+export interface PackCase {
+  id: string;
+  lot: string;
+  article: string;
+  depot: string;
+  caseUnit: string;
+  declared: number;
+  state: CaseState;
+  shipment: string | null;
+  line: string | null;
+  opening: string | null;
+  openedAt: string | null;
+}
+
+export interface PackOpening {
+  id: string;
+  kind: OpeningKind;
+  caseId: string;
+  lot: string;
+  article: string;
+  depot: string | null;
+  site: string | null;
+  shipment: string | null;
+  line: string | null;
+  basis: string;
+  demand: string | null;
+  declared: number;
+  counted: number;
+  damaged: number;
+  usable: number;
+  short: number;
+  damageItems: DamageItem[];
+  exception: string | null;
+  at: string;
+  operator: string | null;
+}
+
+// 发运行携带的整箱承诺凭据：一行对应一只具体原封箱。
+export interface PackingLink {
+  mode: 'sealed';
+  caseId: string;
+  caseUnit: string;
+  declared: number;
+}
+
 export interface Site {
   id: string;
   label: string;
@@ -22,6 +86,7 @@ export interface Article {
   kind: ContainerKind;
   minimumSecondsAtDelivery: number;
   unit: string;
+  pack: PackSpec | null;
 }
 
 export interface Lot {
@@ -34,6 +99,8 @@ export interface Lot {
   arrivedAt: string;
   total: number;
   available: number;
+  // 仍以原封整箱形式在仓、尚未被承诺的折合基础单位数（每箱按标示含量计）。
+  sealed: number;
   held: number;
   reserved: number;
   transit: number;
@@ -69,6 +136,25 @@ export interface ShipmentLine {
   refused: number;
   missing: number;
   recovered: number;
+  packing: PackingLink | null;
+}
+
+export interface ReceiptLine {
+  line: string;
+  accepted: number;
+  refused: number;
+  missing: number;
+  reason: Refusal | null;
+  settlement: Settlement;
+  opening: ReceiptOpeningDetail | null;
+}
+
+export interface ReceiptOpeningDetail {
+  id: string;
+  counted: number;
+  damageItems: DamageItem[];
+  basis: string;
+  note: string | null;
 }
 
 export interface Shipment {
@@ -92,7 +178,7 @@ export interface Exception {
   shipment: string | null;
   line: string | null;
   openedAt: string;
-  origin: 'depot-intake' | 'depot-inspection' | 'receipt' | 'recovered';
+  origin: 'depot-intake' | 'depot-inspection' | 'case-opening' | 'receipt' | 'recovered';
   reason: string;
   total: number;
   remaining: number;
@@ -129,6 +215,8 @@ export interface Book {
   shipments: Map<string, Shipment>;
   exceptions: Map<string, Exception>;
   receipts: Map<string, Receipt>;
+  cases: Map<string, PackCase>;
+  openings: Map<string, PackOpening>;
 }
 
 export interface Event {
@@ -157,6 +245,8 @@ export function empty(): Book {
     shipments: new Map(),
     exceptions: new Map(),
     receipts: new Map(),
+    cases: new Map(),
+    openings: new Map(),
   };
 }
 
@@ -167,6 +257,38 @@ type Serialized = Pick<Book, 'version' | 'revision' | 'events' | 'lastTime'>
 
 function sorted<T>(source: Map<string, T>): [string, T][] {
   return [...source].sort(([a], [b]) => a.localeCompare(b, 'en'));
+}
+
+// 快照可能来自包装层级上线前的台账；补齐新字段的默认值，使旧库仍可重开核对。
+function migrate(book: Book): Book {
+  for (const article of book.articles.values()) {
+    if (article.pack === undefined) {
+      article.pack = null;
+    }
+  }
+  for (const lot of book.lots.values()) {
+    if (typeof lot.sealed !== 'number') {
+      lot.sealed = 0;
+    }
+  }
+  for (const shipment of book.shipments.values()) {
+    for (const line of shipment.lines) {
+      if (line.packing === undefined) {
+        line.packing = null;
+      }
+    }
+  }
+  for (const receipt of book.receipts.values()) {
+    for (const line of receipt.lines) {
+      if (line.settlement === undefined) {
+        line.settlement = 'loose';
+      }
+      if (line.opening === undefined) {
+        line.opening = null;
+      }
+    }
+  }
+  return book;
 }
 
 export function encode(book: Book): Serialized {
@@ -182,25 +304,34 @@ export function encode(book: Book): Serialized {
     shipments: sorted(book.shipments),
     exceptions: sorted(book.exceptions),
     receipts: sorted(book.receipts),
+    cases: sorted(book.cases),
+    openings: sorted(book.openings),
   };
 }
 
 export function decode(source: string): Book {
-  const data = JSON.parse(source) as Serialized;
+  const data = JSON.parse(source) as Partial<Serialized> & {
+    version?: number;
+    revision?: number;
+    events?: number;
+    lastTime?: string | null;
+  };
   if (data.version !== 1) {
     throw new Error('不支持的台账版本');
   }
-  return {
-    version: data.version,
-    revision: data.revision,
-    events: data.events,
-    lastTime: data.lastTime,
-    sites: new Map(data.sites),
-    articles: new Map(data.articles),
-    lots: new Map(data.lots),
-    demands: new Map(data.demands),
-    shipments: new Map(data.shipments),
-    exceptions: new Map(data.exceptions),
-    receipts: new Map(data.receipts),
-  };
+  return migrate({
+    version: 1,
+    revision: data.revision ?? 0,
+    events: data.events ?? 0,
+    lastTime: data.lastTime ?? null,
+    sites: new Map(data.sites ?? []),
+    articles: new Map(data.articles ?? []),
+    lots: new Map(data.lots ?? []),
+    demands: new Map(data.demands ?? []),
+    shipments: new Map(data.shipments ?? []),
+    exceptions: new Map(data.exceptions ?? []),
+    receipts: new Map(data.receipts ?? []),
+    cases: new Map(data.cases ?? []),
+    openings: new Map(data.openings ?? []),
+  });
 }
